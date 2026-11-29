@@ -65,6 +65,7 @@ def collect_screenshot(dest, ser):
 class TetheredTarget:
     verbose = True
     cellsize = 4
+    prompts = ('>', '+')        # when interpreting, compiling
 
     def __init__(self, port):
         self.open_ser(port, 115200)
@@ -332,9 +333,9 @@ class TetheredTarget:
         while True:
             try:
                 if self.interpreting:
-                    prompt = '>'
+                    prompt = self.prompts[0]
                 else:
-                    prompt = '+'
+                    prompt = self.prompts[1]
                 cmd = input(prompt).strip()
                 self.shellcmd(cmd)
             except KeyboardInterrupt:

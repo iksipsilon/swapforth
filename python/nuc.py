@@ -910,6 +910,8 @@ class AsyncSwapForth(SwapForth):
         self.lit(ns)
 
 class Tethered(swapforth.TetheredTarget):
+    prompts = ('', '')          # just the cursor, as fig-FORTH
+
     def __init__(self, *options):
         self.searchpath = ['.']
         self.log = open("log", "w")
