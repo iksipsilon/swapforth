@@ -55,6 +55,9 @@ class SwapForth:
         self.leaves = []            # tracking LEAVEs from DO..LOOP
         self.ram = array.array('B') # memory
         self.out = sys.stdout.write # default console output
+        self.brk = threading.Event() # set to interrupt the running word
+        self.word = None            # word being interpreted, for errors
+        self.pyerror = ''           # last Python error with no THROW code
 
         self.CELL = CELL
         self.CSIGN = (256 ** self.CELL) >> 1      # Sign bit mask
@@ -144,27 +147,53 @@ class SwapForth:
         if e:
             raise ForthException(e)
 
+    # Translate a Python exception to a THROW code.
+    # (No docstring: that would add this method to the dictionary.)
+    def throw_code(self, e):
+        msg = str(e)
+        if isinstance(e, ForthException):
+            return e.value
+        if isinstance(e, ZeroDivisionError):
+            return -10
+        if isinstance(e, RuntimeError) and 'recursion' in msg:
+            return -5
+        if isinstance(e, IndexError):
+            if 'array' in msg:      # self.ram is an array, stacks are lists
+                return -9
+            # CATCH keeps an item on the return stack, so empty is underflow
+            return -4 if self.r else -6
+        if isinstance(e, struct.error) and 'unpack' in msg:
+            return -9
+        self.pyerror = '%s: %s' % (type(e).__name__, msg)
+        return -256
+
     def CATCH(self):
         self.q('SOURCEA @ SOURCEC @ >IN @')
         self.q('SOURCEID @ >R')
         source_spec = self.popn(3)
         (ds,rs,ip) = (len(self.d) - 1, len(self.r), self.ip)
+        loop = (self.loopC, self.loopL)
         try:
             self.EXECUTE()
-        except ForthException as e:
+        except swapforth.Bye:       # QUIT is not caught
+            raise
+        except Exception as e:
+            code = self.throw_code(e)
             if len(self.d) > ds:
                 self.d = self.d[:ds]
             else:
                 self.d = self.d + [0] * (ds - len(self.d))
             self.r = self.r[:rs]
             self.ip = ip
+            (self.loopC, self.loopL) = loop
             self.lit(source_spec[0])
             self.lit(source_spec[1])
             self.lit(source_spec[2])
             self.q('R> SOURCEID !')
             self.q('>IN ! SOURCEC ! SOURCEA !')
-            self.lit(e.value)
+            self.lit(code)
         else:
+            self.r = self.r[:rs - 1]    # discard the saved SOURCEID
             self.lit(0)
 
     def cell_plus(self):
@@ -430,8 +459,10 @@ class SwapForth:
             self.lit(0)
 
     def EXECUTE(self):
-        x = self.d.pop()
-        self.xts[x - 1000]()
+        x = self.d.pop() - 1000
+        if not 0 <= x < len(self.xts):
+            raise ForthException(-9)
+        self.xts[x]()
 
     @setimmediate
     def left_paren(self):
@@ -450,6 +481,9 @@ class SwapForth:
         save = self.ip
         self.ip = 0
         while self.ip < len(code):
+            if self.brk.is_set():
+                self.brk.clear()
+                raise ForthException(-28)
             c = code[self.ip]
             self.ip += 1
             c()
@@ -685,7 +719,6 @@ class SwapForth:
         self.loopC = self.r.pop()
 
     def QUIT(self):
-        print('QUIT')
         raise swapforth.Bye
 
     @setimmediate
@@ -768,6 +801,8 @@ class SwapForth:
             self.parse_name()
             if self.d[-1] == 0:
                 break
+            (a, n) = self.d[-2:]
+            self.word = self.ram[a:a+n]
             self.SFIND()
             i = self.d.pop() + 1
             self.state()
@@ -813,28 +848,58 @@ except ImportError:
 
 class AsyncSwapForth(SwapForth):
 
-    def __init__(self, cmdq, ready, *options):
+    def __init__(self, cmdq, ready, brk, *options):
         SwapForth.__init__(self, *options)
         self.cmdq = cmdq
         self.ready = ready
+        self.brk = brk
         while True:
-            self.REFILL()
-            if not self.d.pop():
-                assert 0, "REFILL failed"
-            self.lit(self.xt(self.interpret))
-            self.CATCH()
-            e = self.d.pop()
+            # Nothing may escape this loop: if this thread dies, the shell
+            # waits for it forever.
+            try:
+                self.word = None
+                self.REFILL()
+                if not self.d.pop():
+                    assert 0, "REFILL failed"
+                self.lit(self.xt(self.interpret))
+                self.CATCH()
+                e = self.d.pop()
+            except swapforth.Bye:
+                self.restart()
+                continue
+            except Exception as ex:
+                e = self.throw_code(ex)
             if e:
-                codes = {
-                    -1  : ": aborted",
-                    -4  : ": stack underflow",
-                    -9  : ": invalid memory address",
-                    -13 : ": undefined word",
-                    -14 : ": interpreting a compile-only word",
-                    -28 : ": user interrupt"}
-                self.out('error: %d%s\n' % (e, codes.get(e, "")))
+                self.report(e)
+                self.d = []
+                self.restart()
             else:
                 self.out('  ok\r\n')
+
+    # As fig-FORTH's QUIT: clear the return stack, stop compilation, and
+    # take input from the terminal. The data stack is left alone.
+    def restart(self):
+        self.r = []
+        self.ip = 0
+        self.leaves = []
+        self.q('0 STATE ! 0 SOURCEID !')
+
+    # As fig-FORTH's ERROR: show the offending word and "?", then the message
+    def report(self, e):
+        codes = {
+            -1  : ": aborted",
+            -4  : ": stack underflow",
+            -5  : ": return stack overflow",
+            -6  : ": return stack underflow",
+            -9  : ": invalid memory address",
+            -10 : ": division by zero",
+            -13 : ": undefined word",
+            -14 : ": interpreting a compile-only word",
+            -28 : ": user interrupt",
+            -256: ": " + self.pyerror}
+        if self.word is not None:
+            self.out(''.join([chr(c) for c in self.word]) + ' ? ')
+        self.out('error: %d%s\n' % (e, codes.get(e, "")))
 
     def ACCEPT(self):
         (a, n) = self.popn(2)
@@ -853,8 +918,9 @@ class Tethered(swapforth.TetheredTarget):
         self.interpreting = False
 
         self.ready = threading.Event()
+        self.brk = threading.Event()
         self.cmdq = queue.Queue()
-        self.t = threading.Thread(target = AsyncSwapForth, args = (self.cmdq, self.ready) + options)
+        self.t = threading.Thread(target = AsyncSwapForth, args = (self.cmdq, self.ready, self.brk) + options)
         self.t.setDaemon(True)
         self.t.start()
         self.ready.wait()
@@ -864,6 +930,14 @@ class Tethered(swapforth.TetheredTarget):
         self.ready.clear()
         self.cmdq.put((writer, cmd))
         self.ready.wait()
+
+    # Called by the shell on Ctrl-C
+    def interrupt(self):
+        print()
+        if not self.ready.is_set():     # a command is running: stop it
+            self.brk.set()
+            self.ready.wait()
+            self.brk.clear()
 
     def interactive_command(self, cmd):
         self.issue(sys.stdout.write, cmd)
